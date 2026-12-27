@@ -1,14 +1,14 @@
 """
-TQQQ / QQQ 周线均线 + RSI 防熊择时策略（纯后端实时计算模块）
+TQQQ / QQQ 周线均线 + RSI 牛熊周期择时策略 2（纯后端实时计算模块）
 
 策略规则（按所选观察窗口 [start_date, end_date] 实时计算）：
 1. 初始状态：在当前所选观察窗口首个交易日满仓持有 QQQ（未进入熊市前一直持有 QQQ，不在牛市中途直接切 TQQQ）。
-2. 熊市判断：当 QQQ 周线收盘跌破周线 MA40 且周线 RSI(14) < 50 时，判断进入熊市，记录对应前高；
-   若当前正持有 TQQQ，则于下一交易日起将 TQQQ 全部换回 QQQ 防熊，并进入熊市等待反转状态。
-3. 反转操作：在已进入熊市后，当 QQQ 周线收盘同时站上 MA10、MA20、MA40 上方时，判断迎来反转，
+2. 熊市判断：当 QQQ 周线收盘跌破周线 MA40 且周线 RSI(14) < 50 时，判断进入熊市，记录对应前高。
+3. 反转操作：在已进入熊市后，当 QQQ 周线 EMA8 上穿周线 EMA21 时，判断迎来反转，
    于下一交易日起将 QQQ 全部转换为 TQQQ。
 4. 获利了结：持有 TQQQ 期间，当 QQQ 日收盘上涨到「前高 × 1.15」时，于下一交易日起将 TQQQ 全部转换回 QQQ，
-   继续等待下一个熊市周期。
+   继续等待下一个熊市周期（若在反转操作之后、获利了结之前又触发了新的熊市判断，则保持持有 TQQQ，
+   并将获利了结所用的「前高」更新为新触发熊市判断对应的前高）。
 """
 
 from __future__ import annotations
@@ -20,9 +20,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-STRATEGY_KEY = "strategy:tqqq_qqq_weekly_bear_guard"
-STRATEGY_LABEL = "TQQQ/QQQ 周线防熊"
-STRATEGY_DESC = "窗口首日满仓QQQ；周线入熊一律切回QQQ防熊；站上周线MA10/20/40转TQQQ；涨至前高×1.15止盈回QQQ"
+STRATEGY_KEY = "strategy:tqqq_qqq_weekly_ma_rsi_2"
+STRATEGY_LABEL = "TQQQ/QQQ 周线择时2"
+STRATEGY_DESC = "窗口首日满仓QQQ；入熊后周线EMA8上穿EMA21转TQQQ；QQQ涨至前高×1.15止盈回QQQ"
 REQUIRED_SYMBOLS = ("QQQ", "TQQQ")
 TAKE_PROFIT_MULT = 1.15
 
@@ -46,7 +46,7 @@ def compute_wilder_rsi(close: pd.Series, period: int = 14) -> pd.Series:
 
 
 def compute_weekly_signals(qqq_close: pd.Series) -> pd.DataFrame:
-    """基于 QQQ 全历史日线收盘价提取每周最后交易日收盘，计算周线 MA10/20/40 与 RSI(14)。"""
+    """基于 QQQ 全历史日线收盘价提取每周最后交易日收盘，计算周线 MA40、EMA8/21 与 RSI(14)。"""
     s = qqq_close.sort_index().dropna()
     if s.empty:
         return pd.DataFrame()
@@ -57,13 +57,13 @@ def compute_weekly_signals(qqq_close: pd.Series) -> pd.DataFrame:
     weekly_rows = df_daily.groupby("week_period", sort=True).tail(1).copy()
     w_close = weekly_rows["close"]
 
-    ma10 = w_close.rolling(10, min_periods=10).mean()
-    ma20 = w_close.rolling(20, min_periods=20).mean()
     ma40 = w_close.rolling(40, min_periods=40).mean()
+    ema8 = w_close.ewm(span=8, adjust=False, min_periods=8).mean()
+    ema21 = w_close.ewm(span=21, adjust=False, min_periods=21).mean()
     rsi14 = compute_wilder_rsi(w_close, period=14)
 
     bear_sig = (w_close < ma40) & (rsi14 < 50.0)
-    rev_sig = (w_close > ma10) & (w_close > ma20) & (w_close > ma40)
+    rev_sig = (ema8 > ema21) & (ema8.shift(1) <= ema21.shift(1))
 
     # 若最后一周尚未结束（非周五且距今不足 3 天），不提前触发未完结周线信号
     if len(weekly_rows) > 0:
@@ -75,9 +75,9 @@ def compute_weekly_signals(qqq_close: pd.Series) -> pd.DataFrame:
     return pd.DataFrame(
         {
             "w_close": w_close,
-            "ma10": ma10,
-            "ma20": ma20,
             "ma40": ma40,
+            "ema8": ema8,
+            "ema21": ema21,
             "rsi14": rsi14,
             "bear_sig": bear_sig.fillna(False).astype(bool),
             "rev_sig": rev_sig.fillna(False).astype(bool),
@@ -121,6 +121,7 @@ def _get_prepared_context(market_series: dict[str, pd.Series]) -> dict[str, Any]
     if len(aligned) < 2:
         return None
 
+    week_end_dates = set(weekly_df.index)
     bear_dates = set(weekly_df.index[weekly_df["bear_sig"]])
     rev_dates = set(weekly_df.index[weekly_df["rev_sig"]])
 
@@ -130,6 +131,7 @@ def _get_prepared_context(market_series: dict[str, pd.Series]) -> dict[str, Any]
         "qqq_peak": aligned["QQQ_PEAK"].to_numpy(dtype=float),
         "ret_qqq": aligned["QQQ"].pct_change().fillna(0.0).to_numpy(dtype=float),
         "ret_tqqq": aligned["TQQQ"].pct_change().fillna(0.0).to_numpy(dtype=float),
+        "is_week_end": np.array([ts in week_end_dates for ts in aligned.index], dtype=bool),
         "is_bear_sig": np.array([ts in bear_dates for ts in aligned.index], dtype=bool),
         "is_rev_sig": np.array([ts in rev_dates for ts in aligned.index], dtype=bool),
     }
@@ -190,17 +192,19 @@ def evaluate_strategy(
     qqq_peak = ctx["qqq_peak"]
     ret_qqq = ctx["ret_qqq"]
     ret_tqqq = ctx["ret_tqqq"]
+    is_week_end = ctx["is_week_end"]
     is_bear_sig = ctx["is_bear_sig"]
     is_rev_sig = ctx["is_rev_sig"]
 
     # State 0: 初始/止盈后持有 QQQ（等待进入下一个熊市周期）
-    # State 1: 已入熊市持有 QQQ（等待反转信号）
-    # State 2: 反转后持有 TQQQ（涨至前高*1.15 止盈回 QQQ；若中途再触发熊市判断则次日全部换回 QQQ 并回到 State 1）
+    # State 1: 已入熊市持有 QQQ（等待周线 EMA8 上穿 EMA21 反转信号）
+    # State 2: 反转后持有 TQQQ（一直持有至 QQQ 涨到前高*1.15 获利了结；中途若再触发熊市判断则更新前高）
     state_holdings = ("QQQ", "QQQ", "TQQQ")
     cur_state = 0
     cur_nav = 1.0
     bear_peak: float | None = None
     tp_target: float | None = None
+    in_state2_bear_wave = False
 
     out_dates: list[str] = []
     out_values: list[float] = []
@@ -244,6 +248,7 @@ def evaluate_strategy(
                 bear_peak = float(qqq_peak[i])
             elif is_rev_sig[i]:
                 next_state = 2
+                in_state2_bear_wave = False
                 ref_peak = bear_peak if bear_peak is not None else float(qqq_peak[i])
                 tp_target = ref_peak * TAKE_PROFIT_MULT
                 q_px = float(qqq_close[i])
@@ -256,11 +261,12 @@ def evaluate_strategy(
                     "direction": "up",
                     "color": "#109868",
                     "tag": "→TQQQ",
-                    "hud": "反转→TQQQ",
+                    "hud": "EMA8上穿21→TQQQ",
                 }
         elif cur_state == 2:
             if tp_target is not None and qqq_close[i] >= tp_target:
                 next_state = 0
+                in_state2_bear_wave = False
                 q_px = float(qqq_close[i])
                 is_position_switch = True
                 marker_info = {
@@ -276,21 +282,23 @@ def evaluate_strategy(
                 bear_peak = None
                 tp_target = None
             elif is_bear_sig[i]:
-                next_state = 1
                 bear_peak = float(qqq_peak[i])
-                tp_target = None
-                q_px = float(qqq_close[i])
-                is_position_switch = True
-                marker_info = {
-                    "date": d_str,
-                    "effectiveDate": dates[i + 1] if i + 1 < i1 else d_str,
-                    "qqqPrice": round(q_px, 2),
-                    "shape": "triangle",
-                    "direction": "down",
-                    "color": "#E11D48",
-                    "tag": "入熊→QQQ",
-                    "hud": f"入熊→QQQ · 前高 {bear_peak:.2f}",
-                }
+                tp_target = bear_peak * TAKE_PROFIT_MULT
+                if not in_state2_bear_wave:
+                    in_state2_bear_wave = True
+                    q_px = float(qqq_close[i])
+                    marker_info = {
+                        "date": d_str,
+                        "effectiveDate": d_str,
+                        "qqqPrice": round(q_px, 2),
+                        "shape": "circle",
+                        "hollow": True,
+                        "color": "#E11D48",
+                        "tag": "再入熊市",
+                        "hud": f"再入熊市 · 前高 {bear_peak:.2f}",
+                    }
+            elif is_week_end[i]:
+                in_state2_bear_wave = False
 
         if marker_info is not None and (not is_position_switch or i + 1 < i1):
             out_markers.append(marker_info)
@@ -342,7 +350,7 @@ def _load_local_close(csv_path: Path) -> pd.Series:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="运行 TQQQ/QQQ 周线防熊择时策略回测")
+    parser = argparse.ArgumentParser(description="运行 TQQQ/QQQ 周线择时2 策略回测")
     parser.add_argument("--start", default=None, help="观察窗口开始日期 YYYY-MM-DD")
     parser.add_argument("--end", default=None, help="观察窗口结束日期 YYYY-MM-DD")
     args = parser.parse_args()

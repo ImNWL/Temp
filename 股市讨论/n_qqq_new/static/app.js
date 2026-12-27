@@ -168,12 +168,23 @@
     return `${val.toFixed(digits)}x`;
   }
 
-  function hashStringFNV1a(str) {
-    let h = 2166136261;
+  function hashStringMurmur3(str, seed = 0) {
+    let h = seed >>> 0;
     for (let i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i);
-      h = Math.imul(h, 16777619);
+      let k = str.charCodeAt(i);
+      k = Math.imul(k, 0xcc9e2d51);
+      k = (k << 15) | (k >>> 17);
+      k = Math.imul(k, 0x1b873593);
+      h ^= k;
+      h = (h << 13) | (h >>> 19);
+      h = (Math.imul(h, 5) + 0xe6546b64) >>> 0;
     }
+    h ^= str.length;
+    h ^= h >>> 16;
+    h = Math.imul(h, 0x85ebca6b);
+    h ^= h >>> 13;
+    h = Math.imul(h, 0xc2b2ae35);
+    h ^= h >>> 16;
     return h >>> 0;
   }
 
@@ -187,18 +198,21 @@
     return `#${toHex(f(0))}${toHex(f(8))}${toHex(f(4))}`;
   }
 
-  function colorFromName(name) {
-    const h1 = hashStringFNV1a(name);
-    const h2 = hashStringFNV1a(`${name}#sat`);
-    let pos = h1 % NON_BLUE_TOTAL_DEG;
-    let hue = 0;
+  function posToNonBlueHue(pos) {
+    let p = ((pos % NON_BLUE_TOTAL_DEG) + NON_BLUE_TOTAL_DEG) % NON_BLUE_TOTAL_DEG;
     for (const [a, b] of NON_BLUE_HUE_ARCS) {
-      if (pos < b - a) {
-        hue = a + pos;
-        break;
+      if (p < b - a) {
+        return a + p;
       }
-      pos -= b - a;
+      p -= b - a;
     }
+    return NON_BLUE_HUE_ARCS[0][0];
+  }
+
+  function colorFromName(name) {
+    const h1 = hashStringMurmur3(name);
+    const h2 = hashStringMurmur3(`${name}#sat`);
+    const hue = posToNonBlueHue(h1 % NON_BLUE_TOTAL_DEG);
     const sat = 66 + (h2 % 16);
     const light =
       hue >= 84 && hue <= 156
